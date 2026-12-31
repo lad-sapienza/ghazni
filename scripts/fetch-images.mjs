@@ -37,6 +37,7 @@ const root = join(__dirname, '..');
 rmSync(join(root, '.bdus-cache'), { recursive: true, force: true });
 
 const { flattenDomain } = await import('../src/utils/taxonomy.ts');
+const { throttle } = await import('../src/utils/throttle.ts');
 const { bdusListAll, bdusRecord } = await import('../src/utils/bdus.ts');
 
 const baseUrl = (process.env.BDUS_BASE_URL || 'https://bdus.lad-sapienza.it/ghazni').replace(/\/$/, '');
@@ -132,6 +133,36 @@ async function pool(items, concurrency, fn) {
 }
 
 let downloaded = 0;
+const failed = new Set();
+
+// The API limits key traffic (by default 120 requests per minute from one
+// address) and answers 429 with Retry-After. Without retrying, an image
+// refused this way was skipped and the page got the placeholder instead.
+const MAX_ATTEMPTS = 10;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The file's bytes, or null if it could not be downloaded. Retries 429, 5xx and network errors. */
+async function downloadFile(url) {
+  for (let attempt = 1; ; attempt++) {
+    let problem;
+    let retryAfter = 0;
+    try {
+      await throttle();
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${process.env.BDUS_API_KEY}` } });
+      if (res.ok) return Buffer.from(await res.arrayBuffer());
+      problem = `HTTP ${res.status}`;
+      retryAfter = Number(res.headers.get('retry-after'));
+      if (res.status !== 429 && res.status < 500) attempt = MAX_ATTEMPTS;
+    } catch (err) {
+      problem = err.message;
+    }
+    if (attempt >= MAX_ATTEMPTS) {
+      console.warn(`  ! ${url} -> ${problem}, skipped`);
+      return null;
+    }
+    await sleep(retryAfter > 0 ? retryAfter * 1000 : Math.min(1000 * 2 ** (attempt - 1), 60_000));
+  }
+}
 
 const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif']);
 
@@ -154,14 +185,16 @@ await pool([...recordIds], 15, async (key) => {
     // Files are addressed by uuid and projects/{app}/files/ is no longer served:
     // the original is read through the API, authenticated with the build key.
     const url = `${baseUrl}/api/file/${file.uuid}`;
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${process.env.BDUS_API_KEY}` } });
-    if (!res.ok) {
-      console.warn(`  ! ${url} -> HTTP ${res.status}`);
+    const data = await downloadFile(url);
+    if (!data) {
+      failed.add(filename);
       continue;
     }
-    writeFileSync(join(outDir, filename), Buffer.from(await res.arrayBuffer()));
+    writeFileSync(join(outDir, filename), data);
     downloaded++;
   }
 });
 
-console.log(`Done. ${downloaded} new images downloaded (${already.size} total in public/images/bdus/).`);
+console.log(`Done. ${downloaded} new images downloaded (${already.size - failed.size} total in public/images/bdus/).`);
+// Shown as an annotation on the GitHub Actions run: the build stays green.
+if (failed.size) console.log(`::warning::${failed.size} images could not be downloaded; their pages show the placeholder.`);

@@ -31,6 +31,7 @@
  * retry/backoff of its own, so that's a reliability improvement "for free".
  */
 import type { FilterNode } from './shortsql.ts';
+import { throttle } from './throttle.ts';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -72,6 +73,26 @@ function diskCachePath(cacheKey: string): string {
   return join(DISK_CACHE_DIR, `${hash}.json`);
 }
 
+// The shared client retries 429 only: a single 502/503 from the server's proxy
+// used to abort the whole build, an hour in. Those, and dropped connections,
+// are worth waiting out (about five minutes in all).
+const TRANSIENT = /-> HTTP (502|503|504)\b|fetch failed/;
+const RETRY_DELAYS_S = [5, 15, 30, 60, 90, 120];
+
+async function withRetry<T>(request: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await throttle();
+      return await request();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (attempt >= RETRY_DELAYS_S.length || !TRANSIENT.test(message)) throw err;
+      console.warn(`  ! ${message.split(':')[0]}: retrying in ${RETRY_DELAYS_S[attempt]} s`);
+      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_S[attempt] * 1000));
+    }
+  }
+}
+
 export interface BdusListOptions {
   filter?: FilterNode;
   sortField?: string;
@@ -82,7 +103,7 @@ export interface BdusListOptions {
 
 /** Fetches every row matching a filter, paginating internally (v5 caps per_page at 200). */
 export async function bdusListAll(tb: string, opts: BdusListOptions = {}): Promise<any[]> {
-  return sharedBdusListAll(config, tb, opts);
+  return withRetry(() => sharedBdusListAll(config, tb, opts));
 }
 
 /** Fetches the full nested record (core/plugins/files/schema) by internal numeric id — cached, see DISK_CACHE_DIR above. */
@@ -98,7 +119,7 @@ export async function bdusRecord(tb: string, id: number | string): Promise<any> 
     return promise;
   }
 
-  const promise = sharedBdusRecord(config, tb, id).then((data) => {
+  const promise = withRetry(() => sharedBdusRecord(config, tb, id)).then((data) => {
     mkdirSync(DISK_CACHE_DIR, { recursive: true });
     writeFileSync(diskPath, JSON.stringify(data), 'utf8');
     return data;
