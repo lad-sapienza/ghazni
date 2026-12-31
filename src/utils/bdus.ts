@@ -31,6 +31,7 @@
  * retry/backoff of its own, so that's a reliability improvement "for free".
  */
 import type { FilterNode } from './shortsql.ts';
+import { throttle } from './throttle.ts';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -81,6 +82,7 @@ const RETRY_DELAYS_S = [5, 15, 30, 60, 90, 120];
 async function withRetry<T>(request: () => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
+      await throttle();
       return await request();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

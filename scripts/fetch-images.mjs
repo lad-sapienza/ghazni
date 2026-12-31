@@ -37,6 +37,7 @@ const root = join(__dirname, '..');
 rmSync(join(root, '.bdus-cache'), { recursive: true, force: true });
 
 const { flattenDomain } = await import('../src/utils/taxonomy.ts');
+const { throttle } = await import('../src/utils/throttle.ts');
 const { bdusListAll, bdusRecord } = await import('../src/utils/bdus.ts');
 
 const baseUrl = (process.env.BDUS_BASE_URL || 'https://bdus.lad-sapienza.it/ghazni').replace(/\/$/, '');
@@ -146,6 +147,7 @@ async function downloadFile(url) {
     let problem;
     let retryAfter = 0;
     try {
+      await throttle();
       const res = await fetch(url, { headers: { Authorization: `Bearer ${process.env.BDUS_API_KEY}` } });
       if (res.ok) return Buffer.from(await res.arrayBuffer());
       problem = `HTTP ${res.status}`;
